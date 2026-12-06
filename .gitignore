@@ -1,0 +1,8 @@
+node_modules/
+dist/
+*.exe
+.env
+.npm-cache/
+gocache/
+gotmp/
+uploads/

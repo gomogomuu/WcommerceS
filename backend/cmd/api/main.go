@@ -50,9 +50,12 @@ func run() error {
 
 	handler := newHandler(parseOrigins(os.Getenv("ALLOWED_ORIGINS")))
 
-	port := strings.TrimSpace(os.Getenv("SERVER_PORT"))
+	port := strings.TrimSpace(os.Getenv("FUNCTIONS_CUSTOMHANDLER_PORT"))
 	if port == "" {
-		port = "8090"
+		port = strings.TrimSpace(os.Getenv("SERVER_PORT"))
+		if port == "" {
+			port = "8090"
+		}
 	}
 
 	server := &http.Server{

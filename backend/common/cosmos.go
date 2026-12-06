@@ -2,6 +2,7 @@ package common
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,7 +44,18 @@ func InitCosmos() error {
 		return fmt.Errorf("create Cosmos DB credential: %w", err)
 	}
 
-	client, err := azcosmos.NewClientWithKey(endpoint, credential, nil)
+	clientOptions := &azcosmos.ClientOptions{}
+	if isLocalEndpoint(endpoint) {
+		// ponytail: the emulator ships a self-signed certificate; TLS verification is
+		// skipped only for localhost. Upgrade path: supply a trusted emulator CA.
+		clientOptions.Transport = &http.Client{
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec
+			},
+		}
+	}
+
+	client, err := azcosmos.NewClientWithKey(endpoint, credential, clientOptions)
 	if err != nil {
 		return fmt.Errorf("create Cosmos DB client: %w", err)
 	}
@@ -184,6 +196,15 @@ func validatePartitionKey(
 	}
 
 	return nil
+}
+
+func isLocalEndpoint(endpoint string) bool {
+	host := strings.ToLower(strings.TrimSpace(endpoint))
+
+	return strings.HasPrefix(host, "https://localhost") ||
+		strings.HasPrefix(host, "http://localhost") ||
+		strings.HasPrefix(host, "https://127.0.0.1") ||
+		strings.HasPrefix(host, "http://127.0.0.1")
 }
 
 func isNotFound(err error) bool {

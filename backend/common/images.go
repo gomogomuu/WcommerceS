@@ -8,16 +8,19 @@ import (
 	"mime/multipart"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
+	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blockblob"
 	"github.com/google/uuid"
 )
 
 const (
-	MaxImageBytes    = 5 << 20
-	UploadURLPrefix  = "/uploads/"
-	defaultUploadDir = "uploads"
+	MaxImageBytes   = 5 << 20
+	UploadURLPrefix = "/uploads/"
 )
 
 var ErrUnsupportedImageType = errors.New(
@@ -31,34 +34,52 @@ var extensionByContentType = map[string]string{
 	"image/gif":  ".gif",
 }
 
-var uploadDirectory string
+var (
+	blobClient    *azblob.Client
+	containerName string
+)
 
 func InitImageStorage() error {
-	directory := strings.TrimSpace(os.Getenv("UPLOAD_DIRECTORY"))
-	if directory == "" {
-		directory = defaultUploadDir
+	connectionString := os.Getenv("AZURE_STORAGE_CONNECTION_STRING")
+	containerName = os.Getenv("AZURE_STORAGE_CONTAINER_NAME")
+
+	if connectionString == "" || containerName == "" {
+		return fmt.Errorf("AZURE_STORAGE_CONNECTION_STRING and AZURE_STORAGE_CONTAINER_NAME are required")
 	}
 
-	absoluteDirectory, err := filepath.Abs(directory)
+	client, err := azblob.NewClientFromConnectionString(connectionString, nil)
 	if err != nil {
-		return fmt.Errorf("resolve upload directory: %w", err)
+		return fmt.Errorf("create blob client: %w", err)
 	}
 
-	if err := os.MkdirAll(absoluteDirectory, 0o755); err != nil {
-		return fmt.Errorf("create upload directory: %w", err)
-	}
+	blobClient = client
 
-	uploadDirectory = absoluteDirectory
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	containerClient := client.ServiceClient().NewContainerClient(containerName)
+
+	if _, err := containerClient.Create(ctx, nil); err != nil {
+		if !isContainerAlreadyExists(err) {
+			return fmt.Errorf("create blob container %q: %w", containerName, err)
+		}
+	}
 
 	return nil
 }
 
+func isContainerAlreadyExists(err error) bool {
+	var responseError *azcore.ResponseError
+
+	return errors.As(err, &responseError) && responseError.StatusCode == http.StatusConflict
+}
+
 func SaveImage(
-	_ context.Context,
+	ctx context.Context,
 	file multipart.File,
 	header *multipart.FileHeader,
 ) (string, error) {
-	if uploadDirectory == "" {
+	if blobClient == nil {
 		return "", errors.New("image storage is not initialized")
 	}
 
@@ -83,84 +104,52 @@ func SaveImage(
 	}
 
 	fileName := uuid.NewString() + extension
-	filePath := filepath.Join(uploadDirectory, fileName)
+	blockBlobClient := blobClient.ServiceClient().NewContainerClient(containerName).NewBlockBlobClient(fileName)
 
-	destination, err := os.OpenFile(
-		filePath,
-		os.O_WRONLY|os.O_CREATE|os.O_EXCL,
-		0o644,
-	)
+	_, err = blockBlobClient.UploadStream(ctx, file, &blockblob.UploadStreamOptions{
+		HTTPHeaders: &blob.HTTPHeaders{BlobContentType: &contentType},
+	})
 	if err != nil {
-		return "", fmt.Errorf("create uploaded image: %w", err)
-	}
-
-	written, copyErr := io.Copy(destination, io.LimitReader(file, MaxImageBytes+1))
-	closeErr := destination.Close()
-
-	if copyErr != nil {
-		_ = os.Remove(filePath)
-		return "", fmt.Errorf("save uploaded image: %w", copyErr)
-	}
-
-	if closeErr != nil {
-		_ = os.Remove(filePath)
-		return "", fmt.Errorf("close uploaded image: %w", closeErr)
-	}
-
-	if written > MaxImageBytes {
-		_ = os.Remove(filePath)
-		return "", ErrUnsupportedImageType
+		return "", fmt.Errorf("upload image to blob: %w", err)
 	}
 
 	return UploadURLPrefix + fileName, nil
 }
 
-func DeleteImage(_ context.Context, publicURL string) error {
-	if uploadDirectory == "" || !strings.HasPrefix(publicURL, UploadURLPrefix) {
+func DeleteImage(ctx context.Context, publicURL string) error {
+	if blobClient == nil || !strings.HasPrefix(publicURL, UploadURLPrefix) {
 		return nil
 	}
 
 	fileName := strings.TrimPrefix(publicURL, UploadURLPrefix)
-
-	if strings.ContainsAny(fileName, `/\`) {
-		return nil
-	}
-
-	extension := strings.ToLower(filepath.Ext(fileName))
-	supportedExtension := false
-
-	for _, allowedExtension := range extensionByContentType {
-		if extension == allowedExtension {
-			supportedExtension = true
-			break
-		}
-	}
-
-	if !supportedExtension {
-		return nil
-	}
-
-	if _, err := uuid.Parse(strings.TrimSuffix(fileName, extension)); err != nil {
-		return nil
-	}
-
-	err := os.Remove(filepath.Join(uploadDirectory, fileName))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("delete uploaded image: %w", err)
+	_, err := blobClient.ServiceClient().NewContainerClient(containerName).NewBlobClient(fileName).Delete(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("delete image from blob: %w", err)
 	}
 
 	return nil
 }
 
 func ImageFileServer() http.Handler {
-	if uploadDirectory == "" {
-		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			WriteError(w, http.StatusInternalServerError, "image storage is not initialized")
-		})
-	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fileName := strings.TrimPrefix(r.URL.Path, UploadURLPrefix)
+		if fileName == "" {
+			WriteError(w, http.StatusNotFound, "not found")
+			return
+		}
 
-	return http.StripPrefix(
-		UploadURLPrefix,
-		http.FileServer(http.Dir(uploadDirectory)),
-	)
+		resp, err := blobClient.ServiceClient().NewContainerClient(containerName).NewBlobClient(fileName).DownloadStream(r.Context(), nil)
+		if err != nil {
+			WriteError(w, http.StatusNotFound, "image not found")
+			return
+		}
+		defer resp.Body.Close()
+
+		if resp.ContentType != nil {
+			w.Header().Set("Content-Type", *resp.ContentType)
+		}
+		
+		io.Copy(w, resp.Body)
+	})
 }
+
