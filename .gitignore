@@ -6,3 +6,6 @@ dist/
 gocache/
 gotmp/
 uploads/
+
+/backend/handler
+/backend/deploy.zip
